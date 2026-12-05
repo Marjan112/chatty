@@ -23,7 +23,7 @@ use clap::Parser;
 
 use chatty_core::fingerprint::*;
 use chatty_core::message::{Message, send_message, receive_message};
-use chatty_core::utils::{datetime_from_timestamp, MAX_MESSAGES};
+use chatty_core::utils::{datetime_from_timestamp, validate_name, MAX_MESSAGES};
 use chatty_core::env::CHATTY_VERSION;
 
 struct Client {
@@ -114,6 +114,7 @@ impl ServerIdentity {
         let (certificate, private_key) = if cert_path.exists() && key_path.exists() {
             match is_file_only_owner_access(&key_path) {
                 Ok(false) => return Err(std::io::Error::other("Cannot load private key file because it is unprotected.")),
+                // TODO: Error kind can be the same as `err`
                 Err(err) => return Err(std::io::Error::other(format!("Cannot load private key file metadata: {err}"))),
                 _ => {}
             }
@@ -279,23 +280,21 @@ impl Server {
         let kick_tx = {
             let mut clients = self.clients.write().await;
             if clients.iter().any(|(_, c)| c.name == client_name) {
-                let client = match clients.get(client_id) {
-                    Some(client) => client,
-                    None => return
-                };
-                Some(client.outgoing_tx.clone())
+                let Some(client) = clients.get(client_id) else { return };
+                Some((client.outgoing_tx.clone(), "name was already taken".to_string()))
             } else {
-                if let Some(client) = clients.get_mut(client_id) {
-                    client.name = client_name.clone();
+                let Some(client) = clients.get_mut(client_id) else { return };
+                match validate_name(&client_name) {
+                    Ok(client_name) => {client.name = client_name; None}
+                    Err(err) => Some((client.outgoing_tx.clone(), err.to_string()))
                 }
-                None
             }
         };
 
-        if let Some(tx) = kick_tx {
+        if let Some((tx, reason)) = kick_tx {
             let message = Message::ClientKicked {
                 name: client_name.clone(),
-                reason: "name was already taken".into()
+                reason
             };
 
             let _ = tx.send((None, message)).await;

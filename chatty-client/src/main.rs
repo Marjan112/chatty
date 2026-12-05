@@ -68,22 +68,6 @@ fn exit_app(app: &mut App, _: &str) {
     app.shared.exit.store(true, Ordering::Relaxed);
 }
 
-fn validate_name(name: &str) -> io::Result<String> {
-    let trimmed = name.trim();
-
-    if trimmed.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "name cannot be empty"));
-    }
-    if trimmed.len() > 25 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "name is too long"));
-    }
-    if !trimmed.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "name must be alphanumeric, can contain dots, underscores and dashes"));
-    }
-
-    Ok(trimmed.to_string())
-}
-
 fn validate_address(address: &str) -> io::Result<(String, String)> {
     let trimmed = address.trim().to_string();
 

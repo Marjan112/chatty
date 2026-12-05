@@ -60,7 +60,13 @@ fn handle_incoming_message(timestamp_secs: i64, message: Message, shared: &Share
             shared.add_message("name: new name that you requested is already taken by someone else".into());
             *shared.name.lock().unwrap() = old_name;
         },
-        Message::SpamWarning { chances_left } => chat_warn!(shared, "Please stop spamming! You've got {chances_left} chances left before you get banned."),
+        Message::SpamWarning { chances_left } => {
+            if chances_left == 1 {
+                chat_warn!(shared, "Please stop spamming! You've got 1 chance left before you get banned.");
+            } else {
+                chat_warn!(shared, "Please stop spamming! You've got {chances_left} chances left before you get banned.");
+            }
+        }
         Message::ClientBanned { name, color, reason } => {
             if name == *shared.name.lock().unwrap() {
                 *shared.popup.lock().unwrap() = Some(ActivePopup::Info(format!("You have been banned (reason: {reason})")));

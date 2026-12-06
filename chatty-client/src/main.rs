@@ -791,26 +791,8 @@ impl App {
                         msg: input.clone(),
                     };
 
-                    let timestamp_secs = chrono::Local::now().timestamp();
-
-                    match send_message(self.writer.as_mut().unwrap(), &message, Some(timestamp_secs)).await {
-                        Ok(_) => {
-                            let datetime = datetime_from_timestamp(timestamp_secs).to_string();
-                            let name = self.shared.name
-                                .lock()
-                                .unwrap()
-                                .to_owned();
-                            let color = self.shared.color
-                                .lock()
-                                .unwrap();
-                            self.shared.add_message(Line::from(vec![
-                                datetime.into(),
-                                " ".into(),
-                                Span::styled(name, Style::default().fg(*color)),
-                                format!(": {input}").into()
-                            ]));
-                        }
-                        Err(err) => chat_error!(self.shared, "Failed to send message: {err}")
+                    if let Err(err) = send_message(self.writer.as_mut().unwrap(), &message, None).await {
+                        chat_error!(self.shared, "Failed to send message: {err}");
                     }
 
                     self.ui.chat_prompt.textarea.clear();

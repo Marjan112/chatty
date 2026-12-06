@@ -276,22 +276,28 @@ impl Server {
         Some(color)
     }
 
-    async fn client_connected(&self, client_id: &u64, timestamp: i64, client_name: String) {
-        let kick_tx = {
+    async fn client_connected(&self, client_id: &u64, client_name: String) {
+        let (kick_reason, tx) = {
             let mut clients = self.clients.write().await;
-            if clients.iter().any(|(_, c)| c.name == client_name) {
-                let Some(client) = clients.get(client_id) else { return };
-                Some((client.outgoing_tx.clone(), "name was already taken".to_string()))
-            } else {
+
+            if clients.iter().any(|(_, c)| c.name != client_name) {
                 let Some(client) = clients.get_mut(client_id) else { return };
+                let tx = client.outgoing_tx.clone();
+
                 match validate_name(&client_name) {
-                    Ok(client_name) => {client.name = client_name; None}
-                    Err(err) => Some((client.outgoing_tx.clone(), err.to_string()))
+                    Ok(client_name) => {
+                        client.name = client_name;
+                        (None, tx)
+                    }
+                    Err(err) => (Some(err.to_string()), tx)
                 }
+            } else {
+                let Some(client) = clients.get(client_id) else { return };
+                (Some("name was already taken".to_string()), client.outgoing_tx.clone())
             }
         };
 
-        if let Some((tx, reason)) = kick_tx {
+        if let Some(reason) = kick_reason {
             let message = Message::ClientKicked {
                 name: client_name.clone(),
                 reason
@@ -302,18 +308,11 @@ impl Server {
             return;
         }
 
+        let timestamp = Local::now().timestamp();
+
         println!("INFO: `{}` connected at {}", client_name, datetime_from_timestamp(timestamp));
         
         let color = self.client_send_assigned_color(client_id).await.unwrap_or("reset".into());
-
-        let tx = {
-            let clients = self.clients.read().await;
-        
-            match clients.get(client_id) {
-                Some(client) => client.outgoing_tx.clone(),
-                None => return
-            }
-        };
 
         let messages = self.get_messages().await;
 
@@ -330,7 +329,7 @@ impl Server {
         self.broadcast(Some(timestamp), message).await;
     }
 
-    async fn client_broadcast(&self, client_id: &u64, timestamp_secs: i64, msg: String) {
+    async fn client_broadcast(&self, client_id: &u64, msg: String) {
         let (txs, message, client_name) = {
             let clients = self.clients.read().await; 
 
@@ -340,9 +339,8 @@ impl Server {
             };
 
             let txs = clients
-                .iter()
-                .filter(|(id, _)| *id != client_id)
-                .map(|(_, client)| client.outgoing_tx.clone())
+                .values()
+                .map(|c| c.outgoing_tx.clone())
                 .collect::<Vec<_>>();
 
             let message = Message::ClientMessage {
@@ -353,6 +351,8 @@ impl Server {
 
             (txs, message, client.name.clone())
         };
+
+        let timestamp_secs = Local::now().timestamp();
 
         println!("INFO: ({}) `{}` says: {}", datetime_from_timestamp(timestamp_secs), client_name, msg);
 
@@ -489,7 +489,7 @@ where
 {
     init_handshake(&mut stream).await?;
 
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<(Option<i64>, Message)>(64);
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<(Option<i64>, Message)>(MAX_MESSAGES);
 
     server.clients
         .write()
@@ -502,11 +502,11 @@ where
     let reader_task = tokio::spawn(async move {
         loop {
             match receive_message(&mut reader).await {
-                Ok((timestamp, message)) => {
+                Ok((_timestamp, message)) => {
                     match message {
-                        Message::ClientConnected { name, .. } => server_reader.client_connected(&client_id, timestamp, name).await,
+                        Message::ClientConnected { name, .. } => server_reader.client_connected(&client_id, name).await,
                         Message::ClientMessage { msg, .. } => match server_reader.client_message_check(&client_id).await {
-                            MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, timestamp, msg).await,
+                            MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, msg).await,
                             MessageCheckDecision::Reject => {},
                             MessageCheckDecision::Ban => break
                         },

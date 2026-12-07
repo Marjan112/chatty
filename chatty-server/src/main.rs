@@ -280,7 +280,7 @@ impl Server {
         let (kick_reason, tx) = {
             let mut clients = self.clients.write().await;
 
-            if clients.iter().any(|(_, c)| c.name != client_name) {
+            if !clients.values().any(|c| c.name == client_name) {
                 let Some(client) = clients.get_mut(client_id) else { return };
                 let tx = client.outgoing_tx.clone();
 

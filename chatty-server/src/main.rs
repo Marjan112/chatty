@@ -166,10 +166,27 @@ enum MessageCheckDecision {
     Ban
 }
 
+struct Tracker {
+    last_disconnected_at: Option<Instant>,
+    trials: u8,
+    timeout_at: Option<Instant>
+}
+
+impl Tracker {
+    fn new() -> Self {
+        Tracker {
+            last_disconnected_at: None,
+            trials: 3,
+            timeout_at: None
+        }
+    }
+}
+
 struct Server {
     clients: RwLock<HashMap<u64, Client>>,
     banned: RwLock<HashSet<IpAddr>>,
-    messages: Mutex<Vec<(i64, Message)>>
+    messages: Mutex<Vec<(i64, Message)>>,
+    trackers: Mutex<HashMap<IpAddr, Tracker>>
 }
 
 impl Server {
@@ -191,7 +208,8 @@ impl Server {
         Self {
             clients: RwLock::default(),
             banned: RwLock::default(),
-            messages: Mutex::default()
+            messages: Mutex::default(),
+            trackers: Mutex::default()
         }
     }
 
@@ -235,6 +253,10 @@ impl Server {
         };
 
         self.broadcast(Some(timestamp), message).await;
+
+        if let Some(tracker) = self.trackers.lock().await.get_mut(&client.addr.ip()) {
+            tracker.last_disconnected_at = Some(Instant::now());
+        }
     }
 
     async fn client_send_assigned_color(&self, client_id: &u64) -> Option<String> {
@@ -496,6 +518,12 @@ where
         .await
         .insert(client_id, Client::new(addr, outgoing_tx));
 
+    server.trackers
+        .lock()
+        .await
+        .entry(addr.ip())
+        .or_insert_with(Tracker::new);
+
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     let server_reader = server.clone();
@@ -555,6 +583,10 @@ where
 
     let _ = tokio::join!(reader_task, writer_task); 
 
+    if let Some(tracker) = server.trackers.lock().await.get_mut(&addr.ip()) {
+        tracker.last_disconnected_at = Some(Instant::now());
+    }
+
     Ok(())
 }
 
@@ -595,6 +627,31 @@ async fn main() -> std::io::Result<()> {
 
                     if banned.contains(&addr.ip()) {
                         return Err(std::io::ErrorKind::ConnectionRefused.into());
+                    }
+                }
+
+                {
+                    let mut trackers = server.trackers.lock().await;
+
+                    if let Some(tracker) = trackers.get_mut(&addr.ip()) {
+                        if let Some(timeout) = tracker.timeout_at {
+                            if Instant::now().duration_since(timeout) < Duration::from_mins(2) {
+                                return Err(std::io::ErrorKind::ConnectionRefused.into());
+                            }
+
+                            tracker.timeout_at = None;
+                            tracker.trials = 3;
+                        }
+
+                        if tracker.last_disconnected_at.is_some_and(|ld| Instant::now().duration_since(ld) < Duration::from_millis(250)) {
+                            tracker.trials = tracker.trials.saturating_sub(1);
+
+                            if tracker.trials == 0 {
+                                tracker.timeout_at = Some(Instant::now());
+                            }
+
+                            return Err(std::io::ErrorKind::ConnectionRefused.into());
+                        }
                     }
                 }
 

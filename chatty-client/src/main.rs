@@ -139,7 +139,7 @@ const COMMANDS: &[Command] = &[
                         return;
                     }
 
-                    if let Some(writer) = &mut app.writer {
+                    if let Some(writer) = app.writer_mut() {
                         if let Err(err) = send_message(writer, &Message::ClientWantNewName { new_name: new_name_validated.clone() }, None).await {
                             app.shared.add_message(format!("name: failed to change your display name: {err}").into());
                         } else {
@@ -169,7 +169,7 @@ const COMMANDS: &[Command] = &[
                         return;
                     }
 
-                    if let Some(writer) = &mut app.writer {
+                    if let Some(writer) = app.writer_mut() {
                         match send_message(writer, &Message::ClientWantNewColor { new_color: new_color.to_string() }, None).await {
                             Ok(_) => {
                                 let mut current_color = app.shared.color.lock().unwrap(); 
@@ -206,18 +206,7 @@ const COMMANDS: &[Command] = &[
         description: "Disconnect but does not exit",
         signature: "/disconnect",
         predictable_args: None,
-        run: CommandRun::Sync(|app, _| {
-            app.shared.connection.store(false, Ordering::Relaxed);
-
-            app.shared.messages.lock().unwrap().clear();
-            app.shared.clients.lock().unwrap().clear();
-
-            if let Some(handle) = app.receiver_task.take() {
-                handle.abort();
-            }
-
-            app.writer = None;
-        })
+        run: CommandRun::Sync(|app, _| app.disconnect())
     },
     Command {
         name: "theme",
@@ -566,13 +555,17 @@ async fn create_tls_stream(known_hosts: &KnownHosts, host: &str, port: &str) -> 
     Ok((tls_stream, verifier))
 }
 
+enum ConnectionState {
+    NotConnected,
+    Connecting(Box<TlsStream<TcpStream>>),
+    Connected(WriteHalf<TlsStream<TcpStream>>, tokio::task::JoinHandle<()>)
+}
+
 struct App {
     ui: Ui,
     shared: Arc<Shared>,
-    writer: Option<WriteHalf<TlsStream<TcpStream>>>,
-    receiver_task: Option<tokio::task::JoinHandle<()>>,
+    connection_state: ConnectionState,
     known_hosts: KnownHosts,
-    tls_stream: Option<TlsStream<TcpStream>>
 }
 
 impl App {
@@ -580,11 +573,16 @@ impl App {
         Ok(Self {
             ui: Ui::default(),
             shared: Arc::default(),
-            writer: None,
-            receiver_task: None,
+            connection_state: ConnectionState::NotConnected,
             known_hosts: KnownHosts::load()?,
-            tls_stream: None
         })
+    }
+
+    fn writer_mut(&mut self) -> Option<&mut WriteHalf<TlsStream<TcpStream>>> {
+        match &mut self.connection_state {
+            ConnectionState::Connected(writer, _) => Some(writer),
+            _ => None
+        }
     }
 
     async fn connect(&mut self, mut tls_stream: TlsStream<TcpStream>) -> io::Result<()> {
@@ -603,13 +601,25 @@ impl App {
             None
         ).await?;
 
-        self.writer = Some(writer);
+        let receiver_task = spawn_receiver(reader, self.shared.clone());
+        self.connection_state = ConnectionState::Connected(writer, receiver_task);
+
         self.shared.connection.store(true, Ordering::Relaxed);
         *self.shared.name.lock().unwrap() = name;
         *self.shared.messages.lock().unwrap() = greet_message(self.ui.theme_kind);
-        self.receiver_task = Some(spawn_receiver(reader, self.shared.clone()));
 
         Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        if let ConnectionState::Connected(_, handle) = &self.connection_state {
+            handle.abort();
+        }
+
+        self.connection_state = ConnectionState::NotConnected;
+        self.shared.connection.store(false, Ordering::Relaxed);
+        self.shared.messages.lock().unwrap().clear();
+        self.shared.clients.lock().unwrap().clear();
     }
 
     async fn verify_connect_from_cli(&mut self, address: &str, name: &str) -> io::Result<()> {
@@ -661,7 +671,7 @@ impl App {
             ), host, fingerprint);
 
             *self.shared.popup.lock().unwrap() = Some(ActivePopup::VerifyConnect {host, port, fingerprint, message} );
-            self.tls_stream = Some(tls_stream);
+            self.connection_state = ConnectionState::Connecting(Box::new(tls_stream));
         } else {
             self.connect(tls_stream).await?;
         }
@@ -791,8 +801,10 @@ impl App {
                         msg: input.clone(),
                     };
 
-                    if let Err(err) = send_message(self.writer.as_mut().unwrap(), &message, None).await {
-                        chat_error!(self.shared, "Failed to send message: {err}");
+                    if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
+                        if let Err(err) = send_message(writer, &message, None).await {
+                            chat_error!(self.shared, "Failed to send message: {err}");
+                        }
                     }
 
                     self.ui.chat_prompt.textarea.clear();
@@ -807,15 +819,18 @@ impl App {
                 let popup = self.shared.popup.lock().unwrap().clone();
                 if let Some(ActivePopup::VerifyConnect {host, port, fingerprint, ..}) = popup {
                     if let KeyCode::Char('y') = other {
-                        let tls_stream = self.tls_stream.take().unwrap();
-                        self.known_hosts.add(host, port, fingerprint);
-                        if let Err(err) = self.connect(tls_stream).await {
-                            *self.shared.popup.lock().unwrap() = Some(ActivePopup::Error(format!("Failed to connect: {err}")));
-                        } else {
-                            *self.shared.popup.lock().unwrap() = None;
+                        if let ConnectionState::Connecting(tls_stream) = std::mem::replace(&mut self.connection_state, ConnectionState::NotConnected) {
+                            self.known_hosts.add(host, port, fingerprint);
+                            if let Err(err) = self.connect(*tls_stream).await {
+                                *self.shared.popup.lock().unwrap() = Some(ActivePopup::Error(format!("Failed to connect: {err}")));
+                            } else {
+                                *self.shared.popup.lock().unwrap() = None;
+                            }
                         }
                     } else if let KeyCode::Char('n') = other {
-                        let _ = self.tls_stream.take().unwrap().shutdown().await;
+                        if let ConnectionState::Connecting(tls_stream) = &mut self.connection_state {
+                            let _ = tls_stream.shutdown().await;
+                        }
                         *self.shared.popup.lock().unwrap() = None;
                         self.shared.name.lock().unwrap().clear();
                     }
@@ -892,11 +907,7 @@ impl App {
                 }
             })?;
 
-            if !self.shared.connection.load(Ordering::Relaxed) {
-                self.writer = None;
-            }
-
-            if let Some(writer) = &mut self.writer {
+            if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
                 if get_client_list_timer.elapsed() >= Duration::from_secs(1) {
                     let _ = send_message(writer, &Message::GetClientList, None).await;
                     get_client_list_timer = Instant::now();

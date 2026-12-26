@@ -206,7 +206,7 @@ const COMMANDS: &[Command] = &[
         description: "Disconnect but does not exit",
         signature: "/disconnect",
         predictable_args: None,
-        run: CommandRun::Sync(|app, _| app.disconnect())
+        run: CommandRun::Async(|app, _| Box::pin(app.disconnect()))
     },
     Command {
         name: "theme",
@@ -611,8 +611,9 @@ impl App {
         Ok(())
     }
 
-    fn disconnect(&mut self) {
-        if let ConnectionState::Connected(_, handle) = &self.connection_state {
+    async fn disconnect(&mut self) {
+        if let ConnectionState::Connected(writer, handle) = &mut self.connection_state {
+            let _ = writer.shutdown().await;
             handle.abort();
         }
 

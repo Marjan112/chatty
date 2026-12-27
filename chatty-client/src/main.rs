@@ -908,6 +908,10 @@ impl App {
                 }
             })?;
 
+            if !self.shared.connection.load(Ordering::Relaxed) {
+                self.connection_state = ConnectionState::NotConnected;
+            }
+
             if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
                 if get_client_list_timer.elapsed() >= Duration::from_secs(1) {
                     let _ = send_message(writer, &Message::GetClientList, None).await;

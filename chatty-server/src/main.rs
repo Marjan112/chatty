@@ -30,9 +30,7 @@ struct Client {
     addr: SocketAddr,
     name: String,
     color: String,
-    outgoing_tx: Sender<(Option<i64>, Message)>,
-    last_message: Instant,
-    chances_left: u8
+    outgoing_tx: Sender<(Option<i64>, Message)> 
 }
 
 impl Client {
@@ -41,9 +39,7 @@ impl Client {
             addr,
             name: String::new(),
             color: "reset".into(),
-            outgoing_tx,
-            last_message: Instant::now(),
-            chances_left: 6
+            outgoing_tx
         }
     }
 }
@@ -168,16 +164,20 @@ enum MessageCheckDecision {
 
 struct Tracker {
     last_disconnected_at: Option<Instant>,
-    trials: u8,
-    timeout_at: Option<Instant>
+    reconnect_trials: u8,
+    timeout_at: Option<Instant>,
+    last_message: Option<Instant>,
+    message_spam_trials: u8
 }
 
 impl Tracker {
     fn new() -> Self {
         Tracker {
             last_disconnected_at: None,
-            trials: 3,
-            timeout_at: None
+            reconnect_trials: 3,
+            timeout_at: None,
+            last_message: None,
+            message_spam_trials: 6
         }
     }
 }
@@ -446,19 +446,30 @@ impl Server {
 
             let client = match clients.get_mut(client_id) {
                 Some(client) => client,
-                // NOTE: This case shouldn't happen. if it does, then something is wrong.
+                None => return MessageCheckDecision::Reject
+            };
+
+            let mut trackers = self.trackers.lock().await;
+            
+            let tracker = match trackers.get_mut(&client.addr.ip()) {
+                Some(tracker) => tracker,
                 None => return MessageCheckDecision::Reject
             };
 
             let now = Instant::now();
-            if now.duration_since(client.last_message) >= Duration::from_millis(250) {
-                client.last_message = now;
+            if let Some(last_message) = &mut tracker.last_message {
+                if now.duration_since(*last_message) >= Duration::from_millis(250) {
+                    *last_message = now;
+                    return MessageCheckDecision::Allow;
+                }
+            } else {
+                tracker.last_message = Some(now);
                 return MessageCheckDecision::Allow;
             }
 
-            client.chances_left = client.chances_left.saturating_sub(1);
+            tracker.message_spam_trials = tracker.message_spam_trials.saturating_sub(1);
 
-            let (message, ban_ip) = match client.chances_left {
+            let (message, ban_ip) = match tracker.message_spam_trials {
                 0 => (
                     Message::ClientBanned {
                         name: client.name.clone(),
@@ -640,13 +651,13 @@ async fn main() -> std::io::Result<()> {
                             }
 
                             tracker.timeout_at = None;
-                            tracker.trials = 3;
+                            tracker.reconnect_trials = 3;
                         }
 
                         if tracker.last_disconnected_at.is_some_and(|ld| Instant::now().duration_since(ld) < Duration::from_millis(250)) {
-                            tracker.trials = tracker.trials.saturating_sub(1);
+                            tracker.reconnect_trials = tracker.reconnect_trials.saturating_sub(1);
 
-                            if tracker.trials == 0 {
+                            if tracker.reconnect_trials == 0 {
                                 tracker.timeout_at = Some(Instant::now());
                             }
 

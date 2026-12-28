@@ -541,21 +541,18 @@ where
     let reader_task = tokio::spawn(async move {
         loop {
             match receive_message(&mut reader).await {
-                Ok((_timestamp, message)) => {
-                    if let Message::ClientRequest(request) = message {
-                        match request {
-                            ClientRequest::Join(name) => server_reader.client_connected(&client_id, name).await,
-                            ClientRequest::SendMessage(text) => match server_reader.client_message_check(&client_id).await {
-                                MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, text).await,
-                                MessageCheckDecision::Reject => {},
-                                MessageCheckDecision::Ban => break
-                            }
-                            ClientRequest::GetClientList => server_reader.send_client_list(&client_id).await,
-                            ClientRequest::ChangeName(new_name) => server_reader.client_change_name(&client_id, new_name).await,
-                            ClientRequest::ChangeColor(new_color) => server_reader.client_change_color(&client_id, new_color).await
-                        }
+                Ok((_timestamp, Message::ClientRequest(request))) => match request {
+                    ClientRequest::Join(name) => server_reader.client_connected(&client_id, name).await,
+                    ClientRequest::SendMessage(text) => match server_reader.client_message_check(&client_id).await {
+                        MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, text).await,
+                        MessageCheckDecision::Reject => {},
+                        MessageCheckDecision::Ban => break
                     }
+                    ClientRequest::GetClientList => server_reader.send_client_list(&client_id).await,
+                    ClientRequest::ChangeName(new_name) => server_reader.client_change_name(&client_id, new_name).await,
+                    ClientRequest::ChangeColor(new_color) => server_reader.client_change_color(&client_id, new_color).await
                 }
+                Ok(..) => { /* Ayo that's sus */ }
                 Err(err) if matches!(err.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {
                     server_reader.client_disconnect(&client_id, "connection closed").await;
                     break;

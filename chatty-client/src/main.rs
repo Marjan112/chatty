@@ -140,7 +140,7 @@ const COMMANDS: &[Command] = &[
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        if let Err(err) = send_message(writer, &Message::ClientWantNewName { new_name: new_name_validated.clone() }, None).await {
+                        if let Err(err) = send_message(writer, Message::ClientRequest(ClientRequest::ChangeName(new_name_validated.clone())), None).await {
                             app.shared.add_message(format!("name: failed to change your display name: {err}").into());
                         } else {
                             *app.shared.name.lock().unwrap() = new_name_validated;
@@ -170,7 +170,7 @@ const COMMANDS: &[Command] = &[
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        match send_message(writer, &Message::ClientWantNewColor { new_color: new_color.to_string() }, None).await {
+                        match send_message(writer, Message::ClientRequest(ClientRequest::ChangeColor(new_color.to_string())), None).await {
                             Ok(_) => {
                                 let mut current_color = app.shared.color.lock().unwrap(); 
                                 *current_color = new_color_parsed;
@@ -594,10 +594,7 @@ impl App {
 
         send_message(
             &mut writer,
-            &Message::ClientConnected {
-                name: name.clone(),
-                color: "reset".into()
-            },
+            Message::ClientRequest(ClientRequest::Join(name.clone())),
             None
         ).await?;
 
@@ -796,14 +793,10 @@ impl App {
                         return;
                     }
 
-                    let message = Message::ClientMessage {
-                        name: String::new(),
-                        color: "reset".into(),
-                        msg: input.clone(),
-                    };
+                    let request = ClientRequest::SendMessage(input.clone());
 
                     if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
-                        if let Err(err) = send_message(writer, &message, None).await {
+                        if let Err(err) = send_message(writer, Message::ClientRequest(request), None).await {
                             chat_error!(self.shared, "Failed to send message: {err}");
                         }
                     }
@@ -914,7 +907,7 @@ impl App {
 
             if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
                 if get_client_list_timer.elapsed() >= Duration::from_secs(1) {
-                    let _ = send_message(writer, &Message::GetClientList, None).await;
+                    let _ = send_message(writer, Message::ClientRequest(ClientRequest::GetClientList), None).await;
                     get_client_list_timer = Instant::now();
                 }
             }

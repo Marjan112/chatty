@@ -17,57 +17,57 @@ use crate::{
     macros::{chat_error, chat_warn}
 };
 
-fn handle_incoming_message(timestamp_secs: i64, message: Message, shared: &Shared) {
+fn handle_incoming_event(timestamp_secs: i64, event: ServerEvent, shared: &Shared) {
     let datetime = datetime_from_timestamp(timestamp_secs).to_string();
 
-    match message {
-        Message::ClientConnected {name, color} =>
+    match event {
+        ServerEvent::ClientJoined {name, color} =>
             shared.add_message(Line::from(vec![
                 datetime.into(),
                 Span::from(" "),
                 Span::styled(name, Style::default().fg(color.parse().unwrap_or_default())),
                 Span::from(" connected"),
             ])),
-        Message::ClientDisconnected {name, color, reason} =>
+        ServerEvent::ClientLeft {name, color, reason} =>
             shared.add_message(Line::from(vec![
                 datetime.into(),
                 Span::from(" "),
                 Span::styled(name, Style::default().fg(color.parse().unwrap_or_default())),
                 format!(" disconnected | {reason}").into()
             ])),
-        Message::ClientMessage {name, color, msg} =>
+        ServerEvent::MessageBroadcast {name, color, text} =>
             shared.add_message(Line::from(vec![
                 datetime.into(),
                 Span::from(" "),
                 Span::styled(name, Style::default().fg(color.parse().unwrap_or_default())),
-                format!(": {msg}").into()
+                format!(": {text}").into()
             ])),
-        Message::ClientList { clients } => {
+        ServerEvent::ClientList(clients) => {
             *shared.clients.lock().unwrap() = clients
                 .into_iter()
                 .map(|(name, color)| (name, color.parse().unwrap_or_default()))
                 .collect();
         }
-        Message::ClientKicked {name, reason} if name == *shared.name.lock().unwrap() => {
+        ServerEvent::ClientKicked {name, reason} if name == *shared.name.lock().unwrap() => {
             *shared.popup.lock().unwrap() = Some(ActivePopup::Info(format!("You have been kicked (reason: {reason})")));
             shared.connection.store(false, Ordering::Relaxed);
             shared.messages.lock().unwrap().clear();
             shared.clients.lock().unwrap().clear();
         }
-        Message::ClientChangedName {old_name, new_name} => shared.add_message(format!("{datetime} {old_name} changed their name to {new_name}").into()),
-        Message::ClientAssignedColor { color } => *shared.color.lock().unwrap() = color.parse().unwrap_or_default(),
-        Message::NameTaken { old_name } => {
+        ServerEvent::ClientNameChanged {old, new} => shared.add_message(format!("{datetime} {old} changed their name to {new}").into()),
+        ServerEvent::ClientColorAssigned(color) => *shared.color.lock().unwrap() = color.parse().unwrap_or_default(),
+        ServerEvent::Error(ServerError::NameAlreadyTaken { old_name }) => {
             shared.add_message("name: new name that you requested is already taken by someone else".into());
             *shared.name.lock().unwrap() = old_name;
         },
-        Message::SpamWarning { chances_left } => {
+        ServerEvent::Warning(ServerWarning::Spam { chances_left }) => {
             if chances_left == 1 {
                 chat_warn!(shared, "Please stop spamming! You've got 1 chance left before you get banned.");
             } else {
                 chat_warn!(shared, "Please stop spamming! You've got {chances_left} chances left before you get banned.");
             }
         }
-        Message::ClientBanned { name, color, reason } => {
+        ServerEvent::ClientBanned { name, color, reason } => {
             if name == *shared.name.lock().unwrap() {
                 *shared.popup.lock().unwrap() = Some(ActivePopup::Info(format!("You have been banned (reason: {reason})")));
                 shared.connection.store(false, Ordering::Relaxed);
@@ -118,7 +118,8 @@ pub fn spawn_receiver<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, shar
     tokio::spawn(async move {
         while shared.connection.load(Ordering::Relaxed) {
             match receive_message(&mut reader).await {
-                Ok((timestamp_secs, message)) => handle_incoming_message(timestamp_secs, message, &shared),
+                Ok((timestamp_secs, Message::ServerEvent(event))) => handle_incoming_event(timestamp_secs, event, &shared),
+                Ok(..) => {/* Something fishy is going on */}
                 Err(err) => handle_receive_error(err, &shared)
             }
         }

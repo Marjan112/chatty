@@ -22,7 +22,7 @@ use chrono::Local;
 use clap::Parser;
 
 use chatty_core::fingerprint::*;
-use chatty_core::message::{Message, send_message, receive_message};
+use chatty_core::message::{Message, ClientRequest, ServerEvent, ServerError, ServerWarning, send_message, receive_message};
 use chatty_core::utils::{datetime_from_timestamp, validate_name, MAX_MESSAGES};
 use chatty_core::env::CHATTY_VERSION;
 
@@ -30,11 +30,11 @@ struct Client {
     addr: SocketAddr,
     name: String,
     color: String,
-    outgoing_tx: Sender<(Option<i64>, Message)> 
+    outgoing_tx: Sender<(Option<i64>, ServerEvent)> 
 }
 
 impl Client {
-    fn new(addr: SocketAddr, outgoing_tx: Sender<(Option<i64>, Message)>) -> Self {
+    fn new(addr: SocketAddr, outgoing_tx: Sender<(Option<i64>, ServerEvent)>) -> Self {
         Self {
             addr,
             name: String::new(),
@@ -185,7 +185,7 @@ impl Tracker {
 struct Server {
     clients: RwLock<HashMap<u64, Client>>,
     banned: RwLock<HashSet<IpAddr>>,
-    messages: Mutex<Vec<(i64, Message)>>,
+    events: Mutex<Vec<(i64, ServerEvent)>>,
     trackers: Mutex<HashMap<IpAddr, Tracker>>
 }
 
@@ -208,23 +208,23 @@ impl Server {
         Self {
             clients: RwLock::default(),
             banned: RwLock::default(),
-            messages: Mutex::default(),
+            events: Mutex::default(),
             trackers: Mutex::default()
         }
     }
 
-    async fn get_messages(&self) -> Vec<(i64, Message)> {
-        self.messages.lock().await.clone()
+    async fn get_events(&self) -> Vec<(i64, ServerEvent)> {
+        self.events.lock().await.clone()
     }
 
-    async fn add_message(&self, timestamp: i64, message: Message) {
-        let mut messages = self.messages.lock().await;
-        messages.push((timestamp, message));
+    async fn add_event(&self, timestamp: i64, event: ServerEvent) {
+        let mut events = self.events.lock().await;
+        events.push((timestamp, event));
 
-        let messages_len = messages.len();
+        let messages_len = events.len();
 
         if messages_len > MAX_MESSAGES {
-            messages.drain(..messages_len - MAX_MESSAGES);
+            events.drain(..messages_len - MAX_MESSAGES);
         }
     }
 
@@ -246,13 +246,13 @@ impl Server {
 
         println!("INFO: `{}` disconnected at {} | {}", client.name, datetime_from_timestamp(timestamp), reason);
 
-        let message = Message::ClientDisconnected {
+        let event = ServerEvent::ClientLeft {
             name: client.name,
             color: client.color,
             reason: reason.to_string()
         };
 
-        self.broadcast(Some(timestamp), message).await;
+        self.broadcast(Some(timestamp), event).await;
 
         if let Some(tracker) = self.trackers.lock().await.get_mut(&client.addr.ip()) {
             tracker.last_disconnected_at = Some(Instant::now());
@@ -291,9 +291,9 @@ impl Server {
             (client.outgoing_tx.clone(), client.color.clone())
         };
 
-        let message = Message::ClientAssignedColor { color: color.clone() };
+        let event = ServerEvent::ClientColorAssigned(color.clone());
 
-        let _ = tx.send((None, message)).await;
+        let _ = tx.send((None, event)).await;
 
         Some(color)
     }
@@ -320,7 +320,7 @@ impl Server {
         };
 
         if let Some(reason) = kick_reason {
-            let message = Message::ClientKicked {
+            let message = ServerEvent::ClientKicked {
                 name: client_name.clone(),
                 reason
             };
@@ -336,23 +336,23 @@ impl Server {
         
         let color = self.client_send_assigned_color(client_id).await.unwrap_or("reset".into());
 
-        let messages = self.get_messages().await;
+        let events = self.get_events().await;
 
-        for (timestamp, message) in messages {
-            if tx.send((Some(timestamp), message)).await.is_err() {
+        for (timestamp, event) in events {
+            if tx.send((Some(timestamp), event)).await.is_err() {
                 return;
             }
         }
 
-        let message = Message::ClientConnected {
+        let event = ServerEvent::ClientJoined {
             name: client_name,
             color 
         };
-        self.broadcast(Some(timestamp), message).await;
+        self.broadcast(Some(timestamp), event).await;
     }
 
-    async fn client_broadcast(&self, client_id: &u64, msg: String) {
-        let (txs, message, client_name) = {
+    async fn client_broadcast(&self, client_id: &u64, text: String) {
+        let (txs, event, client_name) = {
             let clients = self.clients.read().await; 
 
             let client = match clients.get(client_id) {
@@ -365,24 +365,24 @@ impl Server {
                 .map(|c| c.outgoing_tx.clone())
                 .collect::<Vec<_>>();
 
-            let message = Message::ClientMessage {
+            let event = ServerEvent::MessageBroadcast {
                 name: client.name.clone(),
                 color: client.color.clone(),
-                msg: msg.clone()
+                text: text.clone()
             };
 
-            (txs, message, client.name.clone())
+            (txs, event, client.name.clone())
         };
 
         let timestamp_secs = Local::now().timestamp();
 
-        println!("INFO: ({}) `{}` says: {}", datetime_from_timestamp(timestamp_secs), client_name, msg);
+        println!("INFO: ({}) `{}` says: {}", datetime_from_timestamp(timestamp_secs), client_name, text);
 
         for tx in txs {
-            let _ = tx.send((Some(timestamp_secs), message.clone())).await;
+            let _ = tx.send((Some(timestamp_secs), event.clone())).await;
         }
 
-        self.add_message(timestamp_secs, message).await;
+        self.add_event(timestamp_secs, event).await;
     }
 
     async fn send_client_list(&self, client_id: &u64) {
@@ -400,7 +400,7 @@ impl Server {
             (client.outgoing_tx.clone(), clients)
         };
 
-        let _ = tx.send((None, Message::ClientList { clients })).await;
+        let _ = tx.send((None, ServerEvent::ClientList(clients))).await;
     }
 
     async fn client_change_name(&self, client_id: &u64, new_name: String) {
@@ -417,18 +417,18 @@ impl Server {
                 Err((client.outgoing_tx.clone(), client.name.clone()))
             } else {
                 let old_name = std::mem::replace(&mut client.name, new_name.clone());
-                Ok(Message::ClientChangedName {
-                    old_name,
-                    new_name
+                Ok(ServerEvent::ClientNameChanged {
+                    old: old_name,
+                    new: new_name
                 })
             }
         };
 
         match result {
-            Ok(message) => self.broadcast(None, message).await,
+            Ok(event) => self.broadcast(None, event).await,
             Err((tx, old_name)) => {
-                let message = Message::NameTaken { old_name };
-                let _ = tx.send((None, message)).await;
+                let event = ServerEvent::Error(ServerError::NameAlreadyTaken { old_name });
+                let _ = tx.send((None, event)).await;
             }
         }
     }
@@ -471,7 +471,7 @@ impl Server {
 
             let (message, ban_ip) = match tracker.message_spam_trials {
                 0 => (
-                    Message::ClientBanned {
+                    ServerEvent::ClientBanned {
                         name: client.name.clone(),
                         color: client.color.clone(),
                         reason: "spamming".into()
@@ -479,7 +479,7 @@ impl Server {
                     Some(client.addr.ip())
                 ),
                 chances_left => (
-                    Message::SpamWarning { chances_left },
+                    ServerEvent::Warning(ServerWarning::Spam { chances_left }),
                     None
                 ),
             };
@@ -497,8 +497,8 @@ impl Server {
         MessageCheckDecision::Reject
     }
 
-    async fn broadcast(&self, timestamp: Option<i64>, msg: Message) {
-        let timestamp = timestamp.unwrap_or(Local::now().timestamp());
+    async fn broadcast(&self, timestamp: Option<i64>, event: ServerEvent) {
+        let timestamp = timestamp.unwrap_or_else(|| Local::now().timestamp());
 
         let txs: Vec<_> = {
             let clients = self.clients.read().await;
@@ -508,10 +508,10 @@ impl Server {
                 .collect()
         };
 
-        self.add_message(timestamp, msg.clone()).await;
+        self.add_event(timestamp, event.clone()).await;
 
         for tx in txs {
-            let _ = tx.send((Some(timestamp), msg.clone())).await;
+            let _ = tx.send((Some(timestamp), event.clone())).await;
         }
     }
 }
@@ -522,7 +522,7 @@ where
 {
     init_handshake(&mut stream).await?;
 
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<(Option<i64>, Message)>(MAX_MESSAGES);
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<(Option<i64>, ServerEvent)>(MAX_MESSAGES);
 
     server.clients
         .write()
@@ -542,18 +542,19 @@ where
         loop {
             match receive_message(&mut reader).await {
                 Ok((_timestamp, message)) => {
-                    match message {
-                        Message::ClientConnected { name, .. } => server_reader.client_connected(&client_id, name).await,
-                        Message::ClientMessage { msg, .. } => match server_reader.client_message_check(&client_id).await {
-                            MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, msg).await,
-                            MessageCheckDecision::Reject => {},
-                            MessageCheckDecision::Ban => break
-                        },
-                        Message::GetClientList => server_reader.send_client_list(&client_id).await,
-                        Message::ClientWantNewName { new_name } => server_reader.client_change_name(&client_id, new_name).await,
-                        Message::ClientWantNewColor { new_color } => server_reader.client_change_color(&client_id, new_color).await,
-                        _ => {}
-                    };
+                    if let Message::ClientRequest(request) = message {
+                        match request {
+                            ClientRequest::Join(name) => server_reader.client_connected(&client_id, name).await,
+                            ClientRequest::SendMessage(text) => match server_reader.client_message_check(&client_id).await {
+                                MessageCheckDecision::Allow => server_reader.client_broadcast(&client_id, text).await,
+                                MessageCheckDecision::Reject => {},
+                                MessageCheckDecision::Ban => break
+                            }
+                            ClientRequest::GetClientList => server_reader.send_client_list(&client_id).await,
+                            ClientRequest::ChangeName(new_name) => server_reader.client_change_name(&client_id, new_name).await,
+                            ClientRequest::ChangeColor(new_color) => server_reader.client_change_color(&client_id, new_color).await
+                        }
+                    }
                 }
                 Err(err) if matches!(err.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {
                     server_reader.client_disconnect(&client_id, "connection closed").await;
@@ -569,8 +570,8 @@ where
     
     let server_writer = server.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some((timestamp, message)) = outgoing_rx.recv().await {
-            if let Err(err) = send_message(&mut writer, &message, timestamp).await {
+        while let Some((timestamp, event)) = outgoing_rx.recv().await {
+            if let Err(err) = send_message(&mut writer, Message::ServerEvent(event.clone()), timestamp).await {
                 let reason = match err.kind() {
                     std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe => String::from("connection closed"),
                     _ => err.to_string()
@@ -578,12 +579,12 @@ where
                 server_writer.client_disconnect(&client_id, reason).await;
                 break;
             }
-            match message {
-                Message::ClientKicked { reason, .. } => {
+            match event {
+                ServerEvent::ClientKicked { reason, .. } => {
                     server_writer.client_disconnect(&client_id, format!("kicked: {reason}")).await;
                     break;
                 }
-                Message::ClientBanned { reason, .. } => {
+                ServerEvent::ClientBanned { reason, .. } => {
                     server_writer.client_disconnect(&client_id, format!("banned: {reason}")).await;
                     break;
                 }

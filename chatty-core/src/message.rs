@@ -2,56 +2,64 @@ use std::io;
 use serde::{Serialize, Deserialize};
 use tokio::io::{AsyncReadExt, AsyncRead, AsyncWriteExt, AsyncWrite};
 
-// Make clippy shut up
-#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub enum Message {
-    ClientConnected {
+pub enum ServerError {
+    NameAlreadyTaken { old_name: String }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum ServerWarning {
+    Spam { chances_left: u8 }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum ClientRequest {
+    Join(String),
+    SendMessage(String),
+    ChangeName(String),
+    ChangeColor(String),
+    GetClientList
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum ServerEvent {
+    MessageBroadcast {
+        name: String,
+        color: String,
+        text: String
+    },
+    ClientJoined {
         name: String,
         color: String
     },
-    ClientDisconnected {
+    ClientLeft {
         name: String,
         color: String,
         reason: String
-    },
-    ClientMessage {
-        name: String,
-        color: String,
-        msg: String
-    },
-    GetClientList,
-    ClientList {
-        clients: Vec<(String, String)>
     },
     ClientKicked {
         name: String,
         reason: String
     },
-    ClientWantNewName {
-        new_name: String
-    },
-    ClientChangedName {
-        old_name: String,
-        new_name: String
-    },
-    ClientWantNewColor {
-        new_color: String
-    },
-    ClientAssignedColor {
-        color: String
-    },
-    NameTaken {
-        old_name: String
-    },
-    SpamWarning {
-        chances_left: u8
-    },
     ClientBanned {
         name: String,
         color: String,
         reason: String
-    }
+    },
+    ClientNameChanged {
+        old: String,
+        new: String
+    },
+    ClientColorAssigned(String),
+    ClientList(Vec<(String, String)>),
+    Error(ServerError),
+    Warning(ServerWarning)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum Message {
+    ClientRequest(ClientRequest),
+    ServerEvent(ServerEvent)
 }
 
 pub async fn receive_message<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(i64, Message)> {
@@ -76,10 +84,10 @@ pub async fn receive_message<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result
     Ok((timestamp, message))
 }
 
-pub async fn send_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message, timestamp_secs: Option<i64>) -> io::Result<()> {
-    let timestamp_to_send = timestamp_secs.unwrap_or(chrono::Local::now().timestamp());
+pub async fn send_message<W: AsyncWrite + Unpin>(writer: &mut W, message: Message, timestamp_secs: Option<i64>) -> io::Result<()> {
+    let timestamp_to_send = timestamp_secs.unwrap_or_else(|| chrono::Local::now().timestamp());
 
-    let encoded = postcard::to_allocvec(message)
+    let encoded = postcard::to_allocvec(&message)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let encoded_len = encoded.len() as u32;
 

@@ -8,17 +8,17 @@ pub fn datetime_from_timestamp(secs: i64) -> DelayedFormat<StrftimeItems<'static
         .format("%Y-%m-%d %H:%M")
 }
 
-pub fn validate_name(name: &str) -> std::io::Result<String> {
+pub fn validate_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
 
     if trimmed.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "name cannot be empty"));
+        return Err("name cannot be empty".to_string());
     }
     if trimmed.len() > 25 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "name is too long"));
+        return Err("name is too long".to_string());
     }
     if !trimmed.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "name must be alphanumeric, can contain dots, underscores and dashes"));
+        return Err("name must be alphanumeric, can contain dots, underscores and dashes".to_string());
     }
 
     Ok(trimmed.to_string())

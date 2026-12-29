@@ -140,10 +140,8 @@ const COMMANDS: &[Command] = &[
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        if let Err(err) = send_message(writer, Message::ClientRequest(ClientRequest::ChangeName(new_name_validated.clone())), None).await {
+                        if let Err(err) = send_message(writer, &Message::ClientRequest(ClientRequest::ChangeName(new_name_validated.clone())), None).await {
                             app.shared.add_message(format!("name: failed to change your display name: {err}").into());
-                        } else {
-                            *app.shared.name.lock().unwrap() = new_name_validated;
                         }
                     }
                 }
@@ -170,7 +168,7 @@ const COMMANDS: &[Command] = &[
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        match send_message(writer, Message::ClientRequest(ClientRequest::ChangeColor(new_color.to_string())), None).await {
+                        match send_message(writer, &Message::ClientRequest(ClientRequest::ChangeColor(new_color.to_string())), None).await {
                             Ok(_) => {
                                 let mut current_color = app.shared.color.lock().unwrap(); 
                                 *current_color = new_color_parsed;
@@ -594,7 +592,7 @@ impl App {
 
         send_message(
             &mut writer,
-            Message::ClientRequest(ClientRequest::Join(name.clone())),
+            &Message::ClientRequest(ClientRequest::Join(name.clone())),
             None
         ).await?;
 
@@ -622,7 +620,8 @@ impl App {
 
     async fn verify_connect_from_cli(&mut self, address: &str, name: &str) -> io::Result<()> {
         let (host, port) = validate_address(address)?;
-        let name = validate_name(name)?;
+        let name = validate_name(name)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
         *self.shared.name.lock().unwrap() = name;
 
@@ -655,7 +654,8 @@ impl App {
 
     async fn verify_connect_from_ui(&mut self) -> io::Result<()> {
         let (host, port) = validate_address(&self.ui.address_input_box.lines()[0])?;
-        *self.shared.name.lock().unwrap() = validate_name(&self.ui.name_input_box.lines()[0])?;
+        *self.shared.name.lock().unwrap() = validate_name(&self.ui.name_input_box.lines()[0])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
         let (tls_stream, verifier) = create_tls_stream(&self.known_hosts, &host, &port).await?;
 
@@ -796,7 +796,7 @@ impl App {
                     let request = ClientRequest::SendMessage(input.clone());
 
                     if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
-                        if let Err(err) = send_message(writer, Message::ClientRequest(request), None).await {
+                        if let Err(err) = send_message(writer, &Message::ClientRequest(request), None).await {
                             chat_error!(self.shared, "Failed to send message: {err}");
                         }
                     }
@@ -907,7 +907,7 @@ impl App {
 
             if let ConnectionState::Connected(writer, _) = &mut self.connection_state {
                 if get_client_list_timer.elapsed() >= Duration::from_secs(1) {
-                    let _ = send_message(writer, Message::ClientRequest(ClientRequest::GetClientList), None).await;
+                    let _ = send_message(writer, &Message::ClientRequest(ClientRequest::GetClientList), None).await;
                     get_client_list_timer = Instant::now();
                 }
             }

@@ -3,8 +3,18 @@ use serde::{Serialize, Deserialize};
 use tokio::io::{AsyncReadExt, AsyncRead, AsyncWriteExt, AsyncWrite};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub enum ClientRequest {
+    Join(String),
+    SendMessage(String),
+    ChangeName(String),
+    ChangeColor(String),
+    GetClientList
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum ServerError {
-    NameAlreadyTaken { old_name: String }
+    NameAlreadyTaken,
+    InvalidName(String)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -13,12 +23,15 @@ pub enum ServerWarning {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub enum ClientRequest {
-    Join(String),
-    SendMessage(String),
-    ChangeName(String),
-    ChangeColor(String),
-    GetClientList
+pub enum ServerResponse {
+    Error(ServerError),
+    Warning(ServerWarning),
+    JoinAccepted { color: String },
+    ClientList(Vec<(String, String)>),
+    NameChanged(String),
+    ColorChanged(String),
+    Kicked(String),
+    Banned(String)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -37,28 +50,16 @@ pub enum ServerEvent {
         color: String,
         reason: String
     },
-    ClientKicked {
-        name: String,
-        reason: String
-    },
-    ClientBanned {
-        name: String,
-        color: String,
-        reason: String
-    },
     ClientNameChanged {
         old: String,
         new: String
-    },
-    ClientColorAssigned(String),
-    ClientList(Vec<(String, String)>),
-    Error(ServerError),
-    Warning(ServerWarning)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Message {
     ClientRequest(ClientRequest),
+    ServerResponse(ServerResponse),
     ServerEvent(ServerEvent)
 }
 
@@ -84,10 +85,10 @@ pub async fn receive_message<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result
     Ok((timestamp, message))
 }
 
-pub async fn send_message<W: AsyncWrite + Unpin>(writer: &mut W, message: Message, timestamp_secs: Option<i64>) -> io::Result<()> {
+pub async fn send_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message, timestamp_secs: Option<i64>) -> io::Result<()> {
     let timestamp_to_send = timestamp_secs.unwrap_or_else(|| chrono::Local::now().timestamp());
 
-    let encoded = postcard::to_allocvec(&message)
+    let encoded = postcard::to_allocvec(message)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let encoded_len = encoded.len() as u32;
 

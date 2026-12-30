@@ -140,7 +140,7 @@ const COMMANDS: &[Command] = &[
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        if let Err(err) = send_message(writer, &Message::ClientRequest(ClientRequest::ChangeName(new_name_validated.clone())), None).await {
+                        if let Err(err) = send_message(writer, &Message::ClientRequest(ClientRequest::ChangeName(new_name_validated)), None).await {
                             app.shared.add_message(format!("name: failed to change your display name: {err}").into());
                         }
                     }

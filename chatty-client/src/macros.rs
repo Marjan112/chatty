@@ -10,5 +10,13 @@ macro_rules! chat_warn {
     }
 }
 
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        logger::log_impl("WARNING", format_args!($($arg)*))
+    }
+}
+
 pub(crate) use chat_error;
 pub(crate) use chat_warn;
+
+pub(crate) use log_warn;

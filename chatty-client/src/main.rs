@@ -61,8 +61,11 @@ use shared::*;
 mod ui;
 use ui::*;
 
+mod logger;
+use logger::*;
+
 mod macros;
-use macros::chat_error;
+use macros::*;
 
 fn exit_app(app: &mut App, _: &str) {
     app.shared.exit.store(true, Ordering::Relaxed);
@@ -520,8 +523,9 @@ impl KnownHosts {
         self.hosts.get(&(host, port))
     }
 
-    fn add(&mut self, host: String, port: String, fingerprint: Fingerprint) {
+    fn add(&mut self, host: String, port: String, fingerprint: Fingerprint) -> io::Result<()> {
         self.hosts.insert((host, port), fingerprint);
+        self.save()
     }
 }
 
@@ -560,6 +564,7 @@ struct App {
     shared: Arc<Shared>,
     connection_state: ConnectionState,
     known_hosts: KnownHosts,
+    _logging: Logger
 }
 
 impl App {
@@ -569,6 +574,7 @@ impl App {
             shared: Arc::default(),
             connection_state: ConnectionState::NotConnected,
             known_hosts: KnownHosts::load()?,
+            _logging: Logger::init()
         })
     }
 
@@ -636,7 +642,9 @@ impl App {
 
                 match input.trim().to_lowercase().as_str() {
                     "yes" => {
-                        self.known_hosts.add(host, port, received_key_fingerprint);
+                        if let Err(err) = self.known_hosts.add(host, port, received_key_fingerprint) {
+                            log_warn!("Failed to add new host to known_hosts: {err}");
+                        }
                         return self.connect(tls_stream).await;
                     }
                     "no" => return Err(io::Error::other("user doesn't want to continue connecting")),
@@ -810,7 +818,9 @@ impl App {
                 if let Some(ActivePopup::VerifyConnect {host, port, fingerprint, ..}) = popup {
                     if let KeyCode::Char('y') = other {
                         if let ConnectionState::Connecting(tls_stream) = std::mem::replace(&mut self.connection_state, ConnectionState::NotConnected) {
-                            self.known_hosts.add(host, port, fingerprint);
+                            if let Err(err) = self.known_hosts.add(host, port, fingerprint) {
+                                log_warn!("Failed to add host to known_hosts: {err}"); 
+                            }
                             if let Err(err) = self.connect(*tls_stream).await {
                                 *self.shared.popup.lock().unwrap() = Some(ActivePopup::Error(format!("Failed to connect: {err}")));
                             } else {
@@ -897,6 +907,11 @@ impl App {
                 }
             })?;
 
+            // FIXME: If shared.connection is false, this check keeps reseting connection_state to
+            // NotConnected, even when it's not supposed to do that. For example, when user
+            // encounters unknown host, the connection_state will be set to Connecting while
+            // shared.connection is still false, and this line resets it to NotConnected, and it
+            // won't allow the user to connect.
             if !self.shared.connection.load(Ordering::Relaxed) {
                 self.connection_state = ConnectionState::NotConnected;
             }

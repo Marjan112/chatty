@@ -28,7 +28,7 @@ use ratatui::{
         }
     },
     style::{Color, Style, Stylize},
-    text::{Line, Span},
+    text::Line,
     DefaultTerminal,
 };
 use clap::{Parser, builder::NonEmptyStringValueParser};
@@ -153,36 +153,32 @@ const COMMANDS: &[Command] = &[
         name: "color",
         description: "Change your color",
         signature: "/color <new color>",
-        predictable_args: Some(&[/*colors*/]),
+        predictable_args: Some(DEFAULT_COLORS),
         run: CommandRun::Async(|app, new_color| Box::pin(async move {
             if new_color.is_empty() {
                 app.shared.add_message("usage: /color <new color>".into());
                 return;
             }
 
-            match new_color.parse::<Color>() {
-                Ok(new_color_parsed) => {
-                    if new_color_parsed == *app.shared.color.lock().unwrap() {
+            match validate_color(new_color) {
+                Ok(validated_color) => {
+                    // NOTE: Shouldn't panic since we already validated the color
+                    let parsed_color = validated_color.parse::<Color>().unwrap();
+
+                    if parsed_color == *app.shared.color.lock().unwrap() {
                         app.shared.add_message("color: you already have the color that you requested".into());
                         return;
                     }
 
                     if let Some(writer) = app.writer_mut() {
-                        match send_message(writer, &Message::ClientRequest(ClientRequest::ChangeColor(new_color.to_string())), None).await {
-                            Ok(_) => {
-                                let mut current_color = app.shared.color.lock().unwrap(); 
-                                *current_color = new_color_parsed;
-                                app.shared.add_message(Line::from(vec![
-                                    Span::from("color: changed your color to "),
-                                    Span::styled(current_color.to_string(), Style::default().fg(*current_color))
-                                ]));
-                            }
-                            Err(err) => app.shared.add_message(format!("color: failed to change your color: {err}").into())
+                        if let Err(err) = send_message(writer, &Message::ClientRequest(ClientRequest::ChangeColor(validated_color)), None).await {
+                            app.shared.add_message(format!("color: failed to change your color: {err}").into())
                         }
                     }
                 }
-                Err(_) => app.shared.add_message(format!("color: `{new_color}` not supported, maybe try hex code for that color?").into())
+                Err(err) => app.shared.add_message(format!("color: {err}").into())
             }
+            
         }))
     },
     Command {

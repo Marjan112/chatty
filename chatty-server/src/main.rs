@@ -23,7 +23,7 @@ use clap::Parser;
 
 use chatty_core::fingerprint::*;
 use chatty_core::message::{Message, ClientRequest, ServerResponse, ServerEvent, ServerError, ServerWarning, send_message, receive_message};
-use chatty_core::utils::{datetime_from_timestamp, validate_name, MAX_MESSAGES};
+use chatty_core::utils::{datetime_from_timestamp, validate_name, validate_color, MAX_MESSAGES, DEFAULT_COLORS};
 use chatty_core::env::CHATTY_VERSION;
 
 struct Client {
@@ -44,20 +44,6 @@ impl Client {
     }
     
     fn set_random_color(&mut self) {
-        const DEFAULT_COLORS: &[&str] = &[
-            "red",
-            "green",
-            "yellow",
-            "blue",
-            "magenta",
-            "cyan",
-            "lightred",
-            "lightgreen",
-            "lightyellow",
-            "lightblue",
-            "lightmagenta"
-        ];
-
         let mut hasher = DefaultHasher::new();
         self.name.hash(&mut hasher);
         let hash = hasher.finish();
@@ -422,10 +408,22 @@ impl Server {
     }
 
     async fn client_change_color(&self, client_id: &u64, new_color: String) {
-        let mut clients = self.clients.write().await;
-        if let Some(client) = clients.get_mut(client_id) {
-            client.color = new_color;
-        }
+        let (tx, response) = {
+            let mut clients = self.clients.write().await;
+            let Some(client) = clients.get_mut(client_id) else { return };
+
+            let tx = client.outgoing_tx.clone();
+
+            match validate_color(&new_color) {
+                Ok(new) => {
+                    client.color = new.clone();
+                    (tx, ServerResponse::ColorChanged(new))
+                }
+                Err(err) => (tx, ServerResponse::Error(ServerError::InvalidColor(err)))
+            }
+        };
+
+        let _ = tx.send((None, Message::ServerResponse(response))).await;
     }
 
     async fn client_message_check(&self, client_id: &u64) -> MessageCheckDecision {

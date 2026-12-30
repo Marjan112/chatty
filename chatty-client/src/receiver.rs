@@ -48,7 +48,7 @@ fn handle_incoming_message(timestamp_secs: i64, message: Message, shared: &Share
         Message::ServerResponse(response) => match response {
             ServerResponse::Error(server_error) => match server_error {
                 ServerError::NameAlreadyTaken => chat_error!(shared, "new name that you requested is already taken by someone else"),
-                ServerError::InvalidName(invalid_name_error) => chat_error!(shared, "{invalid_name_error}")
+                ServerError::InvalidName(error) | ServerError::InvalidColor(error) => chat_error!(shared, "{error}")
             }
             ServerResponse::Warning(ServerWarning::Spam { chances_left }) => {
                 if chances_left == 1 {

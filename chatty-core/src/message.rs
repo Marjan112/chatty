@@ -14,7 +14,8 @@ pub enum ClientRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum ServerError {
     NameAlreadyTaken,
-    InvalidName(String)
+    InvalidName(String),
+    InvalidColor(String)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

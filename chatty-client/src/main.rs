@@ -555,8 +555,23 @@ async fn create_tls_stream(known_hosts: &KnownHosts, host: &str, port: &str) -> 
 
 enum ConnectionState {
     NotConnected,
-    Connecting(Box<TlsStream<TcpStream>>),
-    Connected(WriteHalf<TlsStream<TcpStream>>, tokio::task::JoinHandle<()>)
+    VerifyingHost {
+        stream: Box<TlsStream<TcpStream>>,
+        host: String,
+        port: String,
+        fingerprint: Fingerprint
+    },
+    Connected(WriteHalf<TlsStream<TcpStream>>, tokio::task::JoinHandle<()>),
+}
+
+impl ConnectionState {
+    fn is_connected(&self) -> bool {
+        matches!(self, ConnectionState::Connected(..))
+    }
+    
+    fn is_verifying(&self) -> bool {
+        matches!(self, ConnectionState::VerifyingHost { .. })
+    }
 }
 
 struct App {
@@ -564,7 +579,7 @@ struct App {
     shared: Arc<Shared>,
     connection_state: ConnectionState,
     known_hosts: KnownHosts,
-    _logging: Logger
+    _logger: Logger
 }
 
 impl App {
@@ -574,7 +589,7 @@ impl App {
             shared: Arc::default(),
             connection_state: ConnectionState::NotConnected,
             known_hosts: KnownHosts::load()?,
-            _logging: Logger::init()
+            _logger: Logger::init()
         })
     }
 
@@ -672,8 +687,13 @@ impl App {
                 "Are you sure you want to continue connecting?"
             ), host, fingerprint);
 
-            *self.shared.popup.lock().unwrap() = Some(ActivePopup::VerifyConnect {host, port, fingerprint, message} );
-            self.connection_state = ConnectionState::Connecting(Box::new(tls_stream));
+            *self.shared.popup.lock().unwrap() = Some(ActivePopup::VerifyConnect(message));
+            self.connection_state = ConnectionState::VerifyingHost {
+                stream: Box::new(tls_stream),
+                host,
+                port,
+                fingerprint
+            };
         } else {
             self.connect(tls_stream).await?;
         }
@@ -698,7 +718,7 @@ impl App {
                 }
             }
             KeyCode::Tab => {
-                if self.shared.connection.load(Ordering::Relaxed) {
+                if self.connection_state.is_connected() {
                     if let Some(completion) = &mut self.ui.chat_prompt.completion_state {
                         if let Some(full_cmd) = completion.next() {
                             self.ui.chat_prompt.set_text(full_cmd);
@@ -753,7 +773,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if !self.shared.connection.load(Ordering::Relaxed) && self.shared.popup.lock().unwrap().is_none() {
+                if !self.connection_state.is_connected() && self.shared.popup.lock().unwrap().is_none() {
                     match self.ui.connect_form.focused {
                         ConnectFormField::Address => {
                             if !self.ui.address_input_box.is_empty() {
@@ -815,21 +835,21 @@ impl App {
             KeyCode::Down => self.ui.chat_prompt.history_next(),
             other => {
                 let popup = self.shared.popup.lock().unwrap().clone();
-                if let Some(ActivePopup::VerifyConnect {host, port, fingerprint, ..}) = popup {
+                if let Some(ActivePopup::VerifyConnect(..)) = popup {
                     if let KeyCode::Char('y') = other {
-                        if let ConnectionState::Connecting(tls_stream) = std::mem::replace(&mut self.connection_state, ConnectionState::NotConnected) {
+                        if let ConnectionState::VerifyingHost { stream, host, port, fingerprint } = std::mem::replace(&mut self.connection_state, ConnectionState::NotConnected) {
                             if let Err(err) = self.known_hosts.add(host, port, fingerprint) {
                                 log_warn!("Failed to add host to known_hosts: {err}"); 
                             }
-                            if let Err(err) = self.connect(*tls_stream).await {
+                            if let Err(err) = self.connect(*stream).await {
                                 *self.shared.popup.lock().unwrap() = Some(ActivePopup::Error(format!("Failed to connect: {err}")));
                             } else {
                                 *self.shared.popup.lock().unwrap() = None;
                             }
                         }
                     } else if let KeyCode::Char('n') = other {
-                        if let ConnectionState::Connecting(tls_stream) = &mut self.connection_state {
-                            let _ = tls_stream.shutdown().await;
+                        if let ConnectionState::VerifyingHost { mut stream, .. } = std::mem::replace(&mut self.connection_state, ConnectionState::NotConnected) {
+                            let _ = stream.shutdown().await;
                         }
                         *self.shared.popup.lock().unwrap() = None;
                         self.shared.name.lock().unwrap().clear();
@@ -837,7 +857,7 @@ impl App {
                     return;
                 }
 
-                if !self.shared.connection.load(Ordering::Relaxed) {
+                if !self.connection_state.is_connected() {
                     match self.ui.connect_form.focused {
                         ConnectFormField::Address => { self.ui.address_input_box.input(key); }
                         ConnectFormField::Name => { self.ui.name_input_box.input(key); }
@@ -896,7 +916,7 @@ impl App {
             terminal.draw(|frame| {
                 self.ui.fill_background_theme(frame);
 
-                if self.shared.connection.load(Ordering::Relaxed) {
+                if self.connection_state.is_connected() {
                     self.ui.draw_chat(frame, &self.shared);
                 } else {
                     if let Some(popup) = self.shared.popup.lock().unwrap().as_ref() {
@@ -907,12 +927,7 @@ impl App {
                 }
             })?;
 
-            // FIXME: If shared.connection is false, this check keeps reseting connection_state to
-            // NotConnected, even when it's not supposed to do that. For example, when user
-            // encounters unknown host, the connection_state will be set to Connecting while
-            // shared.connection is still false, and this line resets it to NotConnected, and it
-            // won't allow the user to connect.
-            if !self.shared.connection.load(Ordering::Relaxed) {
+            if !self.shared.connection.load(Ordering::Relaxed) && !self.connection_state.is_verifying() {
                 self.connection_state = ConnectionState::NotConnected;
             }
 

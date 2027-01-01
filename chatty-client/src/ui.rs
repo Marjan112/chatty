@@ -9,7 +9,6 @@ use ratatui::{
 use ratatui_textarea::{DataCursor, TextArea};
 
 use crate::Shared;
-use crate::Fingerprint;
 
 pub struct Theme {
     pub foreground: Color,
@@ -190,12 +189,7 @@ impl Widget for Popup<'_> {
 pub enum ActivePopup {
     Info(String),
     Error(String),
-    VerifyConnect {
-        host: String,
-        port: String,
-        fingerprint: Fingerprint,
-        message: String
-    }
+    VerifyConnect(String)
 }
 
 impl ActivePopup {
@@ -223,7 +217,7 @@ impl ActivePopup {
                     .title_style(Style::default().fg(theme.error))
                     .border_style(Style::default().fg(theme.error))
                     .render_centered(area, frame.buffer_mut()),
-            ActivePopup::VerifyConnect { message, .. } =>
+            ActivePopup::VerifyConnect(message) =>
                 Popup::default()
                     .content(message.as_str())
                     .style(Style::default().fg(theme.foreground))

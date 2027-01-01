@@ -81,8 +81,49 @@ fn create_only_owner_access_file(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn create_only_owner_access_file(_path: &Path) -> std::io::Result<fs::File> {
-    todo!("create_only_owner_access_file is not implemented for windows yet.") 
+fn create_only_owner_access_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{CreateFileW, CREATE_NEW},
+    };
+
+    // Windows has no direct equivalent of POSIX mode bits, so the file is created with a
+    // security descriptor that grants access only to the current user, SYSTEM and
+    // Administrators (the Win32-OpenSSH private-key convention).
+    let sd = owner_only_security_descriptor()?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    // SAFETY: `path` is converted to a valid null-terminated UTF-16 string that outlives the
+    // call; `sa` points to a live security descriptor; the returned handle is converted into
+    // a `File` below, which takes ownership.
+    let result = unsafe {
+        CreateFileW(
+            to_wide(path).as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &raw mut sa,
+            CREATE_NEW,
+            0,
+            HANDLE::default(),
+        )
+    };
+
+    // The descriptor is freed by the caller; `CreateFileW` duplicates what it needs.
+    unsafe { LocalFree(sd) };
+
+    if result == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `result` is a valid handle returned by `CreateFileW`; ownership is transferred
+    // to the `File`.
+    Ok(unsafe { fs::File::from_raw_handle(result) })
 }
 
 #[cfg(unix)]
@@ -96,8 +137,280 @@ fn is_file_only_owner_access(path: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(windows)]
-fn is_file_only_owner_access(_path: &Path) -> std::io::Result<bool> {
-    todo!("is_file_only_owner_access is not implemented for windows yet.") 
+fn is_file_only_owner_access(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        },
+        Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+    };
+
+    // Open with `FILE_READ_ATTRIBUTES` + `READ_CONTROL`: enough to read the security
+    // descriptor, but not the file contents.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .access_mode(0x0002_0081) // FILE_READ_ATTRIBUTES | READ_CONTROL
+        .open(path)?;
+
+    // SAFETY: `file` is a live handle valid for the duration of the call; the out-pointers
+    // address live locals; the returned descriptor is freed below and none of the returned
+    // pointers are used afterwards.
+    let (owner, dacl) = unsafe {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+        let status = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+
+        let result = if status == 0 {
+            Ok((owner, dacl))
+        } else {
+            Err(std::io::Error::from_raw_os_error(status as i32))
+        };
+
+        // `LocalFree` on a null pointer is a no-op, so freeing before checking the
+        // status is safe.
+        LocalFree(descriptor);
+
+        result?
+    };
+
+    Ok(dacl_is_owner_only(owner, dacl))
+}
+
+/// Creates a self-relative security descriptor whose DACL grants full access only to the
+/// current user, SYSTEM and Administrators (the Win32-OpenSSH private-key convention).
+#[cfg(windows)]
+fn owner_only_security_descriptor() -> std::io::Result<windows_sys::Win32::Security::PSECURITY_DESCRIPTOR> {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, LocalFree},
+        Security::{
+            ACE_FLAGS, ACL, PSECURITY_DESCRIPTOR, PSID,
+            SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
+            InitializeSecurityDescriptor,
+        },
+        System::SystemServices::SECURITY_DESCRIPTOR_REVISION,
+        Security::Authorization::{
+            EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, TRUSTEE_IS_SID, TRUSTEE_W,
+            SetEntriesInAclW,
+        },
+        Storage::FileSystem::FILE_ALL_ACCESS,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    // The current user's token is opened with `TOKEN_QUERY`, which is required by
+    // `GetTokenInformation`.
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid; `token`
+    // addresses a live local.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // The user SID is stored in a buffer whose size is read from the token first.
+    let mut length = 0u32;
+    // SAFETY: the first call with a null buffer queries the required size; `length` addresses
+    // a live local.
+    unsafe {
+        windows_sys::Win32::Security::GetTokenInformation(
+            token,
+            windows_sys::Win32::Security::TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut length,
+        )
+    };
+    let mut buffer = vec![0u8; length.max(std::mem::size_of::<TOKEN_USER>() as u32) as usize];
+    // SAFETY: `buffer` is at least `length` bytes; `length` addresses a live local.
+    if unsafe {
+        windows_sys::Win32::Security::GetTokenInformation(
+            token,
+            windows_sys::Win32::Security::TokenUser,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        )
+    } == 0
+    {
+        unsafe { LocalFree(token) };
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { LocalFree(token) };
+
+    // SAFETY: `buffer` contains a valid `TOKEN_USER` structure returned by the API above.
+    let user_sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+
+    // SYSTEM and Administrators are well-known, so they are created with `CreateWellKnownSid`.
+    let mut sids: [PSID; 3] = [std::ptr::null_mut(); 3];
+    sids[0] = user_sid;
+    sids[1] = create_well_known_sid(windows_sys::Win32::Security::WinLocalSystemSid)?;
+    sids[2] = create_well_known_sid(windows_sys::Win32::Security::WinBuiltinAdministratorsSid)?;
+
+    // Grant full access to each SID. `TRUSTEE_W` is a struct with a union-like layout; the
+    // `ptstrName` field holds the SID pointer when `TrusteeForm` is `TRUSTEE_IS_SID`.
+    let trustee = |sid: PSID| EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: 0 as ACE_FLAGS,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: 0, // TRUSTEE_IS_UNKNOWN, not used when TrusteeForm is TRUSTEE_IS_SID
+            ptstrName: sid as *mut u16,
+        },
+    };
+
+    let entries = [trustee(sids[0]), trustee(sids[1]), trustee(sids[2])];
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+
+    // SAFETY: `entries` holds three valid EXPLICIT_ACCESS structures with live SID pointers;
+    // `oldacl` is null (build a fresh ACL); on success `dacl` points to a new allocation
+    // owned by the caller, freed below after building the descriptor.
+    let status = unsafe {
+        SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), std::ptr::null_mut(), &mut dacl)
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+
+    // The descriptor is self-relative so it can be embedded in `SECURITY_ATTRIBUTES`.
+    let descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `descriptor` addresses a live local; the API allocates a new security descriptor.
+    if unsafe {
+        InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION)
+    } == 0
+    {
+        unsafe { LocalFree(dacl.cast()) };
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `descriptor` points to a valid security descriptor; `dacl` is a valid ACL.
+    if unsafe {
+        SetSecurityDescriptorDacl(descriptor, 1, dacl, 0)
+    } == 0
+    {
+        let err = std::io::Error::last_os_error();
+        unsafe { LocalFree(dacl.cast()); LocalFree(descriptor) };
+        return Err(err);
+    }
+
+    unsafe { LocalFree(dacl.cast()) };
+    Ok(descriptor)
+}
+
+/// Creates a SID for a well-known account (SYSTEM, Administrators, etc.).
+#[cfg(windows)]
+fn create_well_known_sid(sid_type: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE) -> std::io::Result<windows_sys::Win32::Security::PSID> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{CreateWellKnownSid, PSID},
+        System::Memory::{LMEM_FIXED, LMEM_ZEROINIT, LocalAlloc},
+    };
+
+    // Query the required buffer size.
+    let mut length = 0u32;
+    // SAFETY: the first call with a null `psid` queries the required size; `length` addresses
+    // a live local.
+    unsafe { CreateWellKnownSid(sid_type, std::ptr::null_mut(), std::ptr::null_mut(), &mut length) };
+    if length == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "CreateWellKnownSid returned zero length",
+        ));
+    }
+
+    // Allocate and create the SID.
+    let sid = unsafe { LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, length as usize) };
+    if sid.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `sid` points to a buffer of at least `length` bytes; `length` addresses a live
+    // local and is updated with the actual size used.
+    if unsafe { CreateWellKnownSid(sid_type, std::ptr::null_mut(), sid as PSID, &mut length) } == 0 {
+        unsafe { LocalFree(sid) };
+        return Err(std::io::Error::last_os_error());
+    }
+
+    Ok(sid as PSID)
+}
+
+/// Returns `true` when the DACL grants access only to the owner, SYSTEM and Administrators.
+///
+/// Deny and audit ACEs grant nothing, so they are ignored. Any ACE type this function cannot
+/// parse fails closed (returns `false`), as does a missing owner or a null DACL (the latter
+/// happens on filesystems without ACL support, where the invariant cannot be established).
+#[cfg(windows)]
+fn dacl_is_owner_only(owner: windows_sys::Win32::Security::PSID, dacl: *mut windows_sys::Win32::Security::ACL) -> bool {
+    use windows_sys::Win32::{
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, EqualSid, GetAce, IsWellKnownSid,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
+        System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+    };
+
+    if owner.is_null() || dacl.is_null() {
+        return false;
+    }
+
+    // SAFETY: `dacl` points to a valid ACL owned by the security descriptor returned by
+    // `GetSecurityInfo`, live for the duration of this call.
+    let ace_count = unsafe { (*dacl).AceCount };
+
+    for index in 0..ace_count {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `dacl` is a valid ACL and `ace_ptr` addresses a live local.
+        if unsafe { GetAce(dacl, index as u32, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return false;
+        }
+
+        // SAFETY: every ACE begins with an `ACE_HEADER`, so the cast is valid for reads.
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE {
+            // Deny, audit and other non-granting ACE types grant nothing; anything else
+            // (object/callback ACEs of a shape we cannot parse) fails closed.
+            continue;
+        }
+
+        // SAFETY: an access-allowed ACE has the documented layout `{ header, mask, sid }`.
+        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        let sid = &ace.SidStart as *const u32 as windows_sys::Win32::Security::PSID;
+
+        // SAFETY: `sid` points into the live ACE and `owner` is a valid SID.
+        if unsafe { EqualSid(sid, owner) } != 0
+            || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0
+            || unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0
+        {
+            continue;
+        }
+
+        return false;
+    }
+
+    true
+}
+
+/// Converts a path to a null-terminated UTF-16 string for the `W` APIs.
+#[cfg(windows)]
+fn to_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 struct ServerIdentity {
